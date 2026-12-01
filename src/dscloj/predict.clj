@@ -243,13 +243,22 @@
                          ;; (lazy seqs would fail [:vector ...] Malli validation)
                          (= type-str "json") (try (json/parse-string-strict (strip-code-fences value) true)
                                                   (catch Exception _ value))
-                         :else value))]
+                         :else value))
 
+        ;; Some models (e.g. DeepSeek V4.1 Flash) answer a single-output
+        ;; module with the bare value and omit its [[ ## field ## ]] marker.
+        ;; When there is exactly one output and the response carries no
+        ;; markers at all, the whole response is that field's value.
+        single-unmarked? (and (= 1 (count outputs))
+                              (not (str/blank? response))
+                              (not (re-find #"\[\[\s*##" response)))]
 
     (into {}
           (for [{:keys [name spec]} outputs]
             (let [type-str (spec->type-str spec)
-                  raw-value (extract-field name response)
+                  raw-value (if single-unmarked?
+                              (str/trim response)
+                              (extract-field name response))
                   converted-value (convert-type raw-value type-str)]
               [name converted-value])))))
 

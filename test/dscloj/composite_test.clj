@@ -127,6 +127,31 @@
           result (dscloj/parse-output response extraction-module)]
       (is (= "not json at all" (:action_items result)))))
 
+  (testing "single-output module: bare JSON with no field marker parses"
+    (let [module {:outputs [{:name :metadata
+                             :spec [:map [:title :string] [:kind :string]]}]}
+          response "{\"title\": \"Sync\", \"kind\": \"sales\"}"
+          result (dscloj/parse-output response module)]
+      (is (= {:title "Sync" :kind "sales"} (:metadata result)))))
+
+  (testing "single-output module: bare fenced JSON with no field marker parses"
+    (let [response (str "```json\n" valid-items-json "\n```")
+          result (dscloj/parse-output response extraction-module)]
+      (is (= [{:description "Send proposal" :owner "asha" :priority 1}]
+             (:action_items result)))))
+
+  (testing "single-output module: a different field's marker is not reused"
+    (let [response (str "[[ ## something_else ## ]]\n" valid-items-json)
+          result (dscloj/parse-output response extraction-module)]
+      (is (nil? (:action_items result)))))
+
+  (testing "multi-output module: missing markers still yield nil fields"
+    (let [module {:outputs [{:name :items :spec [:vector :string]}
+                            {:name :confidence :spec :double}]}
+          result (dscloj/parse-output "[\"a\", \"b\"]" module)]
+      (is (nil? (:items result)))
+      (is (nil? (:confidence result)))))
+
   (testing "scalar fields alongside json fields keep scalar parsing"
     (let [module {:outputs [{:name :items :spec [:vector :string]}
                             {:name :confidence :spec :double}]}
