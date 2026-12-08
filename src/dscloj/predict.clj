@@ -197,70 +197,265 @@
         sections (filter some? [input-section output-section interaction-format instructions-section])]
     (str/join "\n" sections)))
 
+;; -----------------------------------------------------------------------------
+;; Output parsing helpers
+;;
+;; Models do not always follow the [[ ## field ## ]] format exactly. These
+;; helpers recover the common deviations (modelled on DSPy's ChatAdapter and
+;; JSONAdapter): JSON without markers, slightly broken or chatty JSON, values
+;; on the marker line, loose booleans, quoted enum values, whole-number floats
+;; and leading <think> blocks. Anything they cannot recover is left as the raw
+;; string, so Malli validation rejects it and `:retries` can kick in.
+;; -----------------------------------------------------------------------------
+
+(def ^:private marker-re #"\[\[\s*##")
+
+(def ^:private leading-think-re
+  #"(?s)\A\s*<(think|thinking)>.*?</\1>")
+
+(defn- strip-leading-think
+  "Drop any <think>/<thinking> blocks at the start of the reply, so markers or
+  JSON written while thinking are not taken as the answer."
+  [text]
+  (loop [t text]
+    (if-let [m (re-find leading-think-re t)]
+      (recur (subs t (count (first m))))
+      t)))
+
+(defn- strip-code-fences
+  "Strip markdown code fences (```json ... ``` or ``` ... ```) around a value."
+  [value]
+  (let [trimmed (str/trim value)]
+    (if-let [match (re-find #"(?s)^```(?:json)?\s*\n?(.*?)\n?```$" trimmed)]
+      (str/trim (second match))
+      trimmed)))
+
+(defn- remove-trailing-commas
+  "Drop commas that directly precede a closing } or ], outside JSON strings."
+  [s]
+  (let [n (count s)
+        sb (StringBuilder.)]
+    (loop [i 0, in-str? false, escaped? false]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt ^String s i)]
+          (cond
+            in-str?
+            (do (.append sb c)
+                (recur (inc i)
+                       (not (and (= c \") (not escaped?)))
+                       (and (= c \\) (not escaped?))))
+
+            (= c \")
+            (do (.append sb c) (recur (inc i) true false))
+
+            (= c \,)
+            (let [j (loop [j (inc i)]
+                      (if (and (< j n)
+                               (Character/isWhitespace (.charAt ^String s j)))
+                        (recur (inc j))
+                        j))]
+              (when-not (and (< j n) (#{\} \]} (.charAt ^String s j)))
+                (.append sb c))
+              (recur (inc i) false false))
+
+            :else
+            (do (.append sb c) (recur (inc i) false false))))))))
+
+(defn- balanced-json-at
+  "The substring of `s` from the { or [ at `start` to its matching close
+  bracket, skipping brackets inside JSON strings; nil if it never closes."
+  [^String s start]
+  (let [n (count s)]
+    (loop [i start, depth 0, in-str? false, escaped? false]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            in-str? (recur (inc i) depth
+                           (not (and (= c \") (not escaped?)))
+                           (and (= c \\) (not escaped?)))
+            (= c \") (recur (inc i) depth true false)
+            (#{\{ \[} c) (recur (inc i) (inc depth) false false)
+            (#{\} \]} c) (if (= 1 depth)
+                           (subs s start (inc i))
+                           (recur (inc i) (dec depth) false false))
+            :else (recur (inc i) depth false false)))))))
+
+(def ^:private max-json-candidates
+  "How many { / [ positions to try when pulling JSON out of prose."
+  20)
+
+(defn- try-parse-json
+  "Parse `s` as JSON, then again with trailing commas removed. Returns
+  {:value v} on success (v may be nil for `null`), nil on failure."
+  [s]
+  (some (fn [candidate]
+          (try {:value (json/parse-string-strict candidate true)}
+               (catch Exception _ nil)))
+        [s (remove-trailing-commas s)]))
+
+(defn- parse-json-lenient
+  "Parse JSON from a model reply: as is, without code fences, with trailing
+  commas removed, or as the first balanced {...} / [...] inside surrounding
+  prose. Returns {:value v} on success, nil on failure."
+  [text]
+  (let [t (strip-code-fences text)]
+    (or (try-parse-json t)
+        (->> (keep-indexed (fn [i c] (when (#{\{ \[} c) i)) t)
+             (take max-json-candidates)
+             (some (fn [start]
+                     (some-> (balanced-json-at t start) try-parse-json)))))))
+
+(defn- unwrap-maybe
+  [spec]
+  (if (and (vector? spec) (= :maybe (first spec))) (last spec) spec))
+
+(defn- enum-values
+  "The allowed values of an [:enum ...] spec (also inside [:maybe ...])."
+  [spec]
+  (let [s (unwrap-maybe spec)]
+    (when (and (vector? s) (= :enum (first s)))
+      (let [vs (rest s)] (set (if (map? (first vs)) (rest vs) vs))))))
+
+(defn- coerce-bool
+  "true/yes/1 and false/no/0 (any case, optional trailing period); anything
+  else is returned unchanged so validation rejects it."
+  [v]
+  (if (string? v)
+    (let [t (-> v str/trim str/lower-case (str/replace #"\.$" ""))]
+      (cond (#{"true" "yes" "1"} t) true
+            (#{"false" "no" "0"} t) false
+            :else v))
+    v))
+
+(defn- coerce-int
+  "Integers, plus whole-number floats like 3.0, 3. or 3e1; anything else is
+  returned unchanged so validation rejects it."
+  [v]
+  (cond
+    (integer? v) (long v)
+    (and (number? v) (== v (Math/rint (double v)))) (long v)
+    (string? v) (let [t (str/trim v)]
+                  (try (Long/parseLong t)
+                       (catch Exception _
+                         (try (.longValueExact (.stripTrailingZeros (BigDecimal. t)))
+                              (catch Exception _ v)))))
+    :else v))
+
+(defn- coerce-float
+  [v]
+  (cond
+    (number? v) (double v)
+    (string? v) (try (Double/parseDouble (str/trim v)) (catch Exception _ v))
+    :else v))
+
+(defn- coerce-str
+  "Strings pass through; for [:enum ...] specs, quotes around an allowed value
+  are removed. Non-string JSON values become strings."
+  [v spec]
+  (cond
+    (string? v)
+    (let [allowed (enum-values spec)
+          unquoted (when-let [[_ _ x] (re-matches #"(?s)\s*([\"'])(.*)\1\s*" v)]
+                     x)]
+      (if (and allowed (not (allowed v)) unquoted (allowed unquoted))
+        unquoted
+        v))
+    (or (map? v) (sequential? v)) (json/generate-string v)
+    :else (str v)))
+
+(defn- coerce-value
+  "Convert a raw field value (a string from the reply, or an already-parsed
+  JSON value) to the type its spec asks for."
+  [v spec]
+  (when (some? v)
+    (case (spec->type-str spec)
+      "bool" (coerce-bool v)
+      "int" (coerce-int v)
+      "float" (coerce-float v)
+      "json" (if (string? v)
+               (if-let [{:keys [value]} (parse-json-lenient v)] value v)
+               v)
+      (coerce-str v spec))))
+
+(defn- extract-marked-field
+  "The text after this field's [[ ## name ## ]] marker, up to the next marker
+  or the end of the reply. The value may start on the marker's own line."
+  [field-name text]
+  (let [pattern (re-pattern
+                 (str "\\[\\[\\s*##\\s*"
+                      (java.util.regex.Pattern/quote (name field-name))
+                      "\\s*##\\s*\\]\\][ \\t]*\\r?\\n?([\\s\\S]*?)(?=\\[\\[\\s*##|\\z)"))]
+    (some-> (re-find pattern text) second str/trim)))
+
+(defn- field-entry
+  "[true value] if JSON object `obj` has a key for `field-name` (as written,
+  or with - and _ swapped), else nil."
+  [obj field-name]
+  (let [n (name field-name)]
+    (some (fn [k] (when (contains? obj k) [true (get obj k)]))
+          (distinct [(keyword n)
+                     (keyword (str/replace n "-" "_"))
+                     (keyword (str/replace n "_" "-"))]))))
+
+(defn- fields-object
+  "When an unmarked reply is a JSON object keyed by the output fields, return
+  it. With one output field the object must hold nothing else, so a bare
+  object value for that field is not mistaken for a wrapper."
+  [text outputs]
+  (let [{obj :value} (parse-json-lenient text)]
+    (when (map? obj)
+      (let [hits (keep #(field-entry obj (:name %)) outputs)]
+        (when (and (seq hits)
+                   (or (> (count outputs) 1)
+                       (= (count hits) (count obj))))
+          obj)))))
+
 (defn parse-output
   "Parse LLM output based on module's output field definitions.
-  
+
   Parameters:
   - response: The LLM response string
   - module: The module definition with :outputs
-  
+
   Returns a map with field names as keys and parsed values.
-  
+
+  Fields are read from [[ ## field ## ]] markers. A reply without any
+  markers is read as a JSON object keyed by the output fields, or, for a
+  single output field, as that field's bare value. Leading <think> blocks
+  are ignored. A value that cannot be converted to its field's type is left
+  as the raw string so validation rejects it.
+
   Example:
     (parse-output llm-response {:outputs [{:name :answer :spec :string}
                                           {:name :confidence :spec :boolean}]})"
   [response {:keys [outputs]}]
-  (let [;; Extract content between [[ ## field_name ## ]] or [[##field_name##]] markers
-        ;; text is nil when the model returns a message with no content
-        ;; (e.g. a reasoning model that spent its budget thinking); treat
-        ;; that as "no fields present" rather than letting re-find NPE.
-        extract-field (fn [field-name text]
-                        (when text
-                          (let [pattern (re-pattern (str "\\[\\[\\s*##\\s*" (name field-name) "\\s*##\\s*\\]\\]\\s*\\n([\\s\\S]*?)(?=\\n\\[\\[\\s*##|$)"))
-                                match (re-find pattern text)]
-                            (when match
-                              (str/trim (second match))))))
-        
-        ;; Strip optional markdown code fences (```json ... ``` or ``` ... ```)
-        strip-code-fences (fn [value]
-                            (let [trimmed (str/trim value)]
-                              (if-let [match (re-find #"(?s)^```(?:json)?\s*\n?(.*?)\n?```$" trimmed)]
-                                (str/trim (second match))
-                                trimmed)))
+  ;; response is nil when the model returns a message with no content (e.g.
+  ;; a reasoning model that spent its budget thinking): no fields present.
+  (let [text (some-> response strip-leading-think)
+        raw-values
+        (cond
+          (nil? text)
+          {}
 
-        ;; Convert string value to appropriate type
-        convert-type (fn [value type-str]
-                       (cond
-                         (nil? value) nil
-                         (= type-str "bool") (or (= value "True")
-                                                  (= value "true")
-                                                  (= value "TRUE"))
-                         (= type-str "int") (try (Long/parseLong value)
-                                                 (catch Exception _ value))
-                         (= type-str "float") (try (Double/parseDouble value)
-                                                   (catch Exception _ value))
-                         ;; parse-string-strict keeps top-level arrays as vectors
-                         ;; (lazy seqs would fail [:vector ...] Malli validation)
-                         (= type-str "json") (try (json/parse-string-strict (strip-code-fences value) true)
-                                                  (catch Exception _ value))
-                         :else value))
+          (re-find marker-re text)
+          (into {} (for [{:keys [name]} outputs]
+                     [name (extract-marked-field name text)]))
 
-        ;; Some models (e.g. DeepSeek V4.1 Flash) answer a single-output
-        ;; module with the bare value and omit its [[ ## field ## ]] marker.
-        ;; When there is exactly one output and the response carries no
-        ;; markers at all, the whole response is that field's value.
-        single-unmarked? (and (= 1 (count outputs))
-                              (not (str/blank? response))
-                              (not (re-find #"\[\[\s*##" response)))]
+          (str/blank? text)
+          {}
 
+          :else
+          (if-let [obj (fields-object text outputs)]
+            (into {} (for [{:keys [name]} outputs]
+                       [name (second (field-entry obj name))]))
+            ;; Some models (e.g. DeepSeek V4.1 Flash) answer a single-output
+            ;; module with the bare value and omit its marker.
+            (when (= 1 (count outputs))
+              {(:name (first outputs)) (str/trim text)})))]
     (into {}
           (for [{:keys [name spec]} outputs]
-            (let [type-str (spec->type-str spec)
-                  raw-value (if single-unmarked?
-                              (str/trim response)
-                              (extract-field name response))
-                  converted-value (convert-type raw-value type-str)]
-              [name converted-value])))))
+            [name (coerce-value (get raw-values name) spec)]))))
 
 (defn- validation-feedback-messages
   "Build the retry messages vector after a failed output validation.
